@@ -1,20 +1,23 @@
 name: ci
-on: [push, pull_request]
+
+# Integración continua: valida cada pull request ANTES de integrar a main.
+# La entrega (evals con Claude, build y publicación) está en cicd.yml.
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
 jobs:
   test-and-evals:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
-        with: { python-version: "3.12" }
+        with: { python-version: "3.12", cache: pip }
       - run: pip install -r requirements-dev.txt
       - run: python -m pytest -q
-      - name: Quality gate (evals con LLM fake)
-        run: python -m evals.run_evals
-      # Opcional: evals contra Claude real solo en main, con secret
-      - name: Evals con Claude
-        if: github.ref == 'refs/heads/main' && env.ANTHROPIC_API_KEY != ''
-        env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          LLM_PROVIDER: anthropic
+      - name: Quality gate (evals con modelo simulado)
         run: python -m evals.run_evals

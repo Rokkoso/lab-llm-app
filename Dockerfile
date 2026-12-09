@@ -1,4 +1,7 @@
 FROM python:3.12-slim
+LABEL org.opencontainers.image.source="https://github.com/Rokkoso/lab-llm-app" \
+      org.opencontainers.image.description="Lab LLM: asistente bancario con RAG, tools, guardrails y evals" \
+      org.opencontainers.image.licenses="MIT"
 WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 COPY requirements.txt .

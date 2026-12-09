@@ -1,0 +1,118 @@
+name: CI/CD
+
+# Entrega continua: cada push a main (o ejecución manual) pasa por 4 etapas.
+# Si una etapa falla, las siguientes no corren y la imagen NO se publica.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read            # por defecto solo lectura; cada job pide lo que necesita
+
+concurrency:
+  group: cicd-${{ github.ref }}
+  cancel-in-progress: true  # si llega un push nuevo, se cancela la ejecución anterior
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}   # ghcr.io/rokkoso/lab-llm-app
+
+jobs:
+  # ── 1. Tests + evals con modelo simulado (rápido, gratis, determinista) ──────────
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12", cache: pip }
+      - run: pip install -r requirements-dev.txt
+      - name: Tests unitarios
+        run: python -m pytest -q
+      - name: Quality gate (modelo simulado)
+        run: python -m evals.run_evals
+
+  # ── 2. Quality gate con Claude real (solo si existe el secreto) ──────────────────
+  evals-llm:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      LLM_PROVIDER: anthropic
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+    steps:
+      - name: ¿Hay API key?
+        id: key
+        run: |
+          if [ -n "$ANTHROPIC_API_KEY" ]; then echo "present=true" >> "$GITHUB_OUTPUT"
+          else echo "::warning::Sin ANTHROPIC_API_KEY: se omiten las evals con Claude real"; fi
+      - uses: actions/checkout@v4
+        if: steps.key.outputs.present == 'true'
+      - uses: actions/setup-python@v5
+        if: steps.key.outputs.present == 'true'
+        with: { python-version: "3.12", cache: pip }
+      - if: steps.key.outputs.present == 'true'
+        run: pip install -r requirements.txt
+      - name: Quality gate (Claude)
+        if: steps.key.outputs.present == 'true'
+        run: python -m evals.run_evals | tee evals-claude.txt
+      - uses: actions/upload-artifact@v4
+        if: steps.key.outputs.present == 'true' && always()
+        with: { name: evals-claude, path: evals-claude.txt, retention-days: 30 }
+
+  # ── 3. Build de la imagen + smoke test del contenedor ────────────────────────────
+  build:
+    needs: evals-llm
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: docker build -t app:candidate .
+      - name: Smoke test (levanta el contenedor y le pregunta algo)
+        run: |
+          docker run -d --name app -p 8000:8000 -e LLM_PROVIDER=fake app:candidate
+          for i in $(seq 1 20); do curl -fs localhost:8000/health && break; sleep 1; done
+          curl -fs localhost:8000/health | grep -q '"status":"ok"'
+          curl -fs -X POST localhost:8000/chat -H 'content-type: application/json' \
+               -d '{"question":"¿Cómo bloqueo mi tarjeta?"}' | tee resp.json
+          grep -q '"status":"answered"' resp.json
+          docker inspect --format '{{.Config.User}}' app | grep -q appuser   # no corre como root
+      - name: Logs del contenedor si algo falló
+        if: failure()
+        run: docker logs app || true
+      - name: Exportar imagen para la etapa de publicación
+        run: docker save app:candidate | gzip > image.tar.gz
+      - uses: actions/upload-artifact@v4
+        with: { name: image, path: image.tar.gz, retention-days: 1 }
+
+  # ── 4. Publicación en GitHub Container Registry ──────────────────────────────────
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write          # único job con permiso de escritura en el registry
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: image }
+      - name: Login a GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Tag y push (sha + latest)
+        run: |
+          IMAGE_LC=$(echo "$IMAGE" | tr '[:upper:]' '[:lower:]')
+          SHORT_SHA=${GITHUB_SHA::7}
+          docker load < image.tar.gz
+          docker tag app:candidate "$IMAGE_LC:$SHORT_SHA"
+          docker tag app:candidate "$IMAGE_LC:latest"
+          docker push "$IMAGE_LC:$SHORT_SHA"
+          docker push "$IMAGE_LC:latest"
+          {
+            echo "## 📦 Imagen publicada"
+            echo "\`$IMAGE_LC:$SHORT_SHA\` (también \`latest\`)"
+            echo
+            echo '```bash'
+            echo "docker run -p 8000:8000 $IMAGE_LC:$SHORT_SHA"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

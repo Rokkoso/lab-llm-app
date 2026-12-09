@@ -1,6 +1,6 @@
 # LAB — Desarrollo de aplicaciones basadas en IA y LLMs
 
-![CI](https://github.com/Rokkoso/lab-llm-app/actions/workflows/ci.yml/badge.svg) ![Python](https://img.shields.io/badge/python-3.12-blue) ![License](https://img.shields.io/badge/license-MIT-green)
+![CI/CD](https://github.com/Rokkoso/lab-llm-app/actions/workflows/cicd.yml/badge.svg) ![Python](https://img.shields.io/badge/python-3.12-blue) ![License](https://img.shields.io/badge/license-MIT-green)
 
 **Caso:** asistente virtual de un banco ficticio (*Banco Andino*). Responde preguntas sobre productos y políticas con **RAG**, simula créditos y consulta reclamos con **tool calling**, se protege con **guardrails**, y se mide con **evals** automáticas que actúan como *quality gate* en CI.
 
@@ -100,7 +100,7 @@ Lee `agent.py` de arriba hacia abajo: es el pipeline completo. Notar: `MAX_TOOL_
 `POST /chat` valida con Pydantic (pregunta vacía → 422). `GET /health` informa proveedor y chunks indexados (sirve como readiness probe en Kubernetes).
 
 ### Módulo 7 — Evals
-`evals/golden.jsonl` tiene 16 casos: RAG, tools, fuera de dominio, seguridad y PII. `run_evals.py` calcula 6 métricas y termina con `exit 1` si alguna baja de su umbral, así CI bloquea el merge.
+`evals/golden.jsonl` tiene 16 casos: RAG, tools, fuera de dominio, seguridad y PII. `run_evals.py` calcula 6 métricas y termina con `exit 1` si alguna baja de su umbral, así el pipeline bloquea el merge o el despliegue.
 
 > En el modo fake el caso **rag-02 falla a propósito**: "¿En cuánto tiempo responden un reclamo?" recupera la sección equivocada porque BM25 no sabe que *tiempo* ≈ *plazo*. Es tu primer ejercicio.
 
@@ -122,7 +122,44 @@ Lee `agent.py` de arriba hacia abajo: es el pipeline completo. Notar: `MAX_TOOL_
 
 ---
 
-## 4. Checklist de producción (para discutir)
+## 4. Pipelines (GitHub Actions)
+
+| Workflow | Cuándo corre | Qué hace |
+|---|---|---|
+| `ci.yml` | Cada pull request | Tests + evals con modelo simulado: valida antes de integrar |
+| `cicd.yml` | Cada push a `main` o manual | Entrega: tests → evals con Claude → build + smoke test → publica la imagen |
+| `ask.yml` | Manual | "Pregúntale al bot": ejecuta una pregunta y muestra el resultado |
+
+### CI/CD (`cicd.yml`)
+
+```
+ push a main
+     │
+ ① test ──────▶ ② evals-llm ──────▶ ③ build ──────────▶ ④ publish
+ tests +        evals con Claude     docker build +       GHCR :sha
+ evals fake     (se omite sin key)   smoke test           y :latest
+```
+
+Si una etapa falla, las siguientes no corren y la imagen no se publica.
+
+1. **test:** 21 tests y evals con el modelo simulado. Rápido, gratis y determinista.
+2. **evals-llm:** las mismas evals con Claude real, como quality gate. Sin el secreto `ANTHROPIC_API_KEY` deja una advertencia y continúa. El reporte se guarda 30 días.
+3. **build:** construye la imagen y la prueba: espera `/health`, hace una pregunta real a `/chat` y verifica que el contenedor no corra como root.
+4. **publish:** publica en GitHub Container Registry la misma imagen probada (no se reconstruye), con el tag del commit para trazabilidad y rollback, y `latest`.
+
+Decisiones de diseño: mínimo privilegio (solo `publish` puede escribir en el registry, con el `GITHUB_TOKEN` automático), lo barato antes que lo caro, `timeout-minutes` por etapa como techo de tiempo y costo, y cancelación de ejecuciones obsoletas.
+
+Para usar la imagen publicada:
+
+```bash
+docker run -p 8000:8000 ghcr.io/rokkoso/lab-llm-app:latest
+```
+
+La imagen queda privada por defecto; para hacerla pública: *Packages → lab-llm-app → Package settings → Change visibility*.
+
+---
+
+## 5. Checklist de producción (para discutir)
 
 - **Seguridad:** los regex de injection son una primera capa; en producción se suma un clasificador, separación estricta datos/instrucciones, mínimo privilegio en tools y aprobación humana para acciones con efecto.
 - **Datos:** PII enmascarada antes de salir hacia el proveedor; revisar residencia de datos y retención del proveedor (relevante en banca: CMF, Ley 19.628/21.719).
@@ -133,7 +170,7 @@ Lee `agent.py` de arriba hacia abajo: es el pipeline completo. Notar: `MAX_TOOL_
 
 ---
 
-## 5. Estructura
+## 6. Estructura
 
 ```
 lab-llm-app/
@@ -143,7 +180,8 @@ lab-llm-app/
 ├── evals/          golden.jsonl · run_evals.py
 ├── scripts/        ask.py (ejecuta una pregunta y publica el resumen)
 ├── tests/          test_core.py (21 tests)
-├── .github/workflows/ci.yml   tests + quality gate
+├── .github/workflows/ci.yml     validación de pull requests
+│                   cicd.yml   entrega: evals con Claude, build y publicación
 │                   ask.yml    "Pregúntale al bot" (manual)
 ├── Dockerfile · Makefile · requirements*.txt · .env.example
 ```
