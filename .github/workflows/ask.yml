@@ -1,0 +1,69 @@
+name: Pregúntale al bot
+
+# Se ejecuta a mano desde GitHub: pestaña Actions -> "Pregúntale al bot" -> Run workflow
+on:
+  workflow_dispatch:
+    inputs:
+      question:
+        description: "Pregunta para el asistente de Banco Andino"
+        required: true
+        default: "¿Cómo bloqueo mi tarjeta si me la roban?"
+      provider:
+        description: "Modelo: auto = Claude si existe el secreto ANTHROPIC_API_KEY, si no el simulado"
+        type: choice
+        options: [auto, anthropic, fake]
+        default: auto
+
+permissions:
+  contents: read          # mínimo privilegio: solo lectura del repo
+
+concurrency:
+  group: ask-the-bot
+  cancel-in-progress: false
+
+jobs:
+  ask:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5     # techo de tiempo (y de costo) por ejecución
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Instalar dependencias
+        run: pip install -r requirements.txt
+
+      - name: Elegir modelo
+        env:
+          REQUESTED: ${{ inputs.provider }}
+          HAS_KEY: ${{ secrets.ANTHROPIC_API_KEY != '' }}
+        run: |
+          case "$REQUESTED" in
+            auto)      if [ "$HAS_KEY" = "true" ]; then P=anthropic; else P=fake; fi ;;
+            anthropic) if [ "$HAS_KEY" != "true" ]; then
+                         echo "::error::Elegiste 'anthropic' pero falta el secreto ANTHROPIC_API_KEY"; exit 1
+                       fi; P=anthropic ;;
+            *)         P=fake ;;
+          esac
+          echo "LLM_PROVIDER=$P" >> "$GITHUB_ENV"
+          echo "Modelo seleccionado: $P"
+
+      - name: Preguntar al asistente
+        env:
+          # La pregunta viaja como variable de entorno, NUNCA interpolada en el script:
+          # así un texto malicioso no puede inyectar comandos en el runner.
+          QUESTION: ${{ inputs.question }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: python -m scripts.ask
+
+      - name: Guardar respuesta completa
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: respuesta-${{ github.run_number }}
+          path: response.json
+          if-no-files-found: ignore
+          retention-days: 7
